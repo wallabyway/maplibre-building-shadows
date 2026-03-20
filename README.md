@@ -8,6 +8,8 @@ MapLibre's `fill-extrusion` layer gives you 3D buildings, but they hover above t
 
 ![Zoomed out — scales to the whole scene](docs/screenshot2.jpg)
 
+https://github.com/user-attachments/assets/beb272ab-ea74-4ea9-9262-4cd5c82dbee8
+
 ## How It Works
 
 The layer reuses MapLibre's existing fill-extrusion geometry (zero additional uploads) to produce:
