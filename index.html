@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AO + Shadow — Combined</title>
+  <link href="https://unpkg.com/maplibre-gl@5.20.2/dist/maplibre-gl.css" rel="stylesheet" />
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    #map { width: 100vw; height: 100vh; }
+    #controls {
+      position: absolute; top: 10px; left: 10px; z-index: 1;
+      background: rgba(255,255,255,0.92); padding: 14px 16px; border-radius: 10px;
+      font: 13px/1.8 system-ui, sans-serif;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.15); min-width: 250px;
+    }
+    #controls h4 { margin: 8px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #666; }
+    #controls h4:first-child { margin-top: 0; }
+    #controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    #controls input[type=range] { flex: 1; }
+    .val { min-width: 40px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <h4>Shadow</h4>
+    <label>Shadow X <input type="range" id="sx" min="-50" max="50" value="-5"> <span class="val" id="sxV">-0.5</span></label>
+    <label>Shadow Y <input type="range" id="sy" min="-50" max="50" value="5"> <span class="val" id="syV">0.5</span></label>
+    <label>H Scale <input type="range" id="hscale" min="10" max="300" value="38"> <span class="val" id="hscaleV">38%</span></label>
+    <label>Intensity <input type="range" id="shInt" min="0" max="100" value="72"> <span class="val" id="shIntV">72%</span></label>
+    <label>Blur <input type="range" id="sBlur" min="0" max="80" value="20"> <span class="val" id="sBlurV">2.0</span></label>
+    <h4>Ambient Occlusion</h4>
+    <label>Radius Min <input type="range" id="rMin" min="2" max="80" value="30"> <span class="val" id="rMinV">30</span></label>
+    <label>Radius Max <input type="range" id="rMax" min="2" max="200" value="120"> <span class="val" id="rMaxV">120</span></label>
+    <label>AO Intensity <input type="range" id="aoInt" min="0.05" max="1.50" step="0.05" value="0.80"> <span class="val" id="aoIntV">0.80</span></label>
+    <label>Offset X <input type="range" id="ox" min="-20" max="20" value="0"> <span class="val" id="oxV">0</span></label>
+    <label>Offset Y <input type="range" id="oy" min="-20" max="20" value="-2"> <span class="val" id="oyV">-2</span></label>
+    <label>Offset Z <input type="range" id="oz" min="-20" max="20" value="-4"> <span class="val" id="ozV">-4</span></label>
+  </div>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/maplibre-gl@5.20.2/dist/maplibre-gl.js"></script>
+  <script type="module">
+    import { AOShadowLayer } from './ao-shadow.mjs?v=6';
+
+    const SOURCE_ID = 'openfreemap';
+    const BUILDINGS = '3d-buildings';
+
+    const layer = new AOShadowLayer({
+      buildingsLayerId: BUILDINGS,
+      sourceId: SOURCE_ID,
+    });
+
+    window.map = new maplibregl.Map({
+      container: 'map',
+      style: 'https://tiles.openfreemap.org/styles/bright',
+      center: [-74.0066, 40.7135],
+      zoom: 15.5,
+      pitch: 45,
+      bearing: -17.6,
+      canvasContextAttributes: { antialias: true },
+    });
+
+    const map = window.map;
+    map.addControl(new maplibregl.NavigationControl());
+
+    map.on('load', () => {
+      function syncLight() {
+        const sx = layer.shadowOffset[0], sy = layer.shadowOffset[1];
+        const azimuthal = (Math.atan2(-sx, -sy) * 180 / Math.PI + 360) % 360;
+        map.setLight({ anchor: 'map', position: [1.2, azimuthal, 30], intensity: 0.5 });
+      }
+      syncLight();
+
+      const layers = map.getStyle().layers;
+      let labelLayer;
+      for (const l of layers) {
+        if (l.type === 'symbol' && l.layout && l.layout['text-field']) { labelLayer = l.id; break; }
+      }
+
+      map.addSource(SOURCE_ID, { url: 'https://tiles.openfreemap.org/planet', type: 'vector' });
+
+      map.addLayer({
+        id: BUILDINGS, source: SOURCE_ID, 'source-layer': 'building',
+        type: 'fill-extrusion', minzoom: 15,
+        filter: ['!=', ['get', 'hide_3d'], true],
+        paint: {
+          'fill-extrusion-color': [
+            'interpolate', ['linear'], ['get', 'render_height'],
+            0, 'lightgray', 200, 'royalblue', 400, 'lightblue',
+          ],
+          'fill-extrusion-height': [
+            'interpolate', ['linear'], ['zoom'], 15, 0, 16, ['get', 'render_height'],
+          ],
+          'fill-extrusion-base': [
+            'case', ['>=', ['get', 'zoom'], 16], ['get', 'render_min_height'], 0,
+          ],
+        },
+      }, labelLayer);
+
+      map.addLayer(layer, BUILDINGS);
+
+      const $ = id => document.getElementById(id);
+      function wire(id, valId, suffix, fn) {
+        const inp = $(id), val = $(valId);
+        const update = () => { val.textContent = inp.value + (suffix || ''); fn(+inp.value); map.triggerRepaint(); };
+        inp.addEventListener('input', update);
+        update();
+      }
+
+      function wireShadowXY(id, valId, idx) {
+        const inp = $(id), val = $(valId);
+        const update = () => {
+          const v = +inp.value / 10;
+          val.textContent = v.toFixed(1);
+          layer.shadowOffset[idx] = v;
+          syncLight();
+          map.triggerRepaint();
+        };
+        inp.addEventListener('input', update);
+        update();
+      }
+      wireShadowXY('sx', 'sxV', 0);
+      wireShadowXY('sy', 'syV', 1);
+      wire('hscale', 'hscaleV', '%', v => { layer._heightScale = v / 100; });
+      wire('shInt',  'shIntV',  '%', v => { layer.shadowColor[3] = v / 100; });
+      wire('sBlur', 'sBlurV',  '',  v => { layer.shadowBlur = v / 10; });
+
+      wire('rMin',  'rMinV',  '',  v => { layer.aoRadiusMin = v; });
+      wire('rMax',  'rMaxV',  '',  v => { layer.aoRadiusMax = v; });
+      wire('aoInt', 'aoIntV', '',  v => { layer.aoIntensity = v; });
+      wire('ox',    'oxV',    'px', v => { layer.aoOffset[0] = v; });
+      wire('oy',    'oyV',    'px', v => { layer.aoOffset[1] = v; });
+      wire('oz',    'ozV',    'px', v => { layer.aoOffset[2] = v; });
+    });
+  </script>
+</body>
+</html>
