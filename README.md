@@ -2,6 +2,8 @@
 
 MapLibre's `fill-extrusion` layer gives you 3D buildings, but they hover above the ground like paper cutouts. **AOShadowLayer** fixes that by merging two cheap, planar techniques -- SDF-based ambient occlusion and projected footprint shadows -- into a single `CustomLayerInterface` that runs in four GPU passes and one screen composite. No shadow maps, no extra cameras, no depth textures. Just drop in a single ES module and your buildings look grounded.
 
+**[Live Demo](https://wallabyway.github.io/maplibre-building-shadows/)**
+
 ![Screenshot](docs/screenshot1.jpg)
 
 ![Zoomed out — scales to the whole scene](docs/screenshot2.jpg)
