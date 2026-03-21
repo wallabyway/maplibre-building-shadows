@@ -343,10 +343,10 @@ export class AOShadowLayer {
       else gl.enableVertexAttribArray(sa.a_height);
       toggleAttribs(gl, true, sa.a_pos, sa.a_normal_ed);
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, bucket.layoutVertexBuffer.buffer);
       bucket.indexBuffer.bind();
       for (const seg of bucket.segments.get()) {
         const byteOff = seg.vertexOffset * LAYOUT_STRIDE;
+        gl.bindBuffer(gl.ARRAY_BUFFER, bucket.layoutVertexBuffer.buffer);
         gl.vertexAttribPointer(sa.a_pos, 2, gl.SHORT, false, LAYOUT_STRIDE, byteOff);
         gl.vertexAttribPointer(sa.a_normal_ed, 4, gl.SHORT, false, LAYOUT_STRIDE, byteOff + 4);
         if (hb) { hb.bind(); gl.vertexAttribPointer(sa.a_height, 1, gl.FLOAT, false, 4, seg.vertexOffset * 4); }
