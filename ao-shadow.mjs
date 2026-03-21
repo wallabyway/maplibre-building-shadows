@@ -92,36 +92,101 @@ const COMP_FS = `
     gl_FragColor = vec4(0.0, 0.0, 0.0, combined);
   }`;
 
-// ── Helpers ─────────────────────────────────────────────────────────
-function mkProg(gl, vSrc, fSrc) {
-  const cs = (t, s) => {
-    const sh = gl.createShader(t);
-    gl.shaderSource(sh, s); gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
-      console.error('[ao-shadow]', gl.getShaderInfoLog(sh));
-    return sh;
-  };
-  const p = gl.createProgram();
-  gl.attachShader(p, cs(gl.VERTEX_SHADER, vSrc));
-  gl.attachShader(p, cs(gl.FRAGMENT_SHADER, fSrc));
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
-    console.error('[ao-shadow] link:', gl.getProgramInfoLog(p));
-  return p;
+// ── GL helpers ──────────────────────────────────────────────────────
+const LAYOUT_STRIDE = 12; // bytes per vertex in MapLibre fill-extrusion layout
+
+function compileShader(gl, type, src) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, src);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
+    console.error('[ao-shadow]', gl.getShaderInfoLog(shader));
+  return shader;
 }
 
-function mkTex(gl, N, useFloat) {
-  const t = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, t);
-  const [ifmt, fmt, tp] = useFloat
+function linkProgram(gl, vSrc, fSrc) {
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl, gl.VERTEX_SHADER, vSrc));
+  gl.attachShader(prog, compileShader(gl, gl.FRAGMENT_SHADER, fSrc));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+    console.error('[ao-shadow] link:', gl.getProgramInfoLog(prog));
+  return prog;
+}
+
+function uniformLocs(gl, prog, names) {
+  return Object.fromEntries(names.map(n => [n, gl.getUniformLocation(prog, n)]));
+}
+
+function attribLocs(gl, prog, names) {
+  return Object.fromEntries(names.map(n => [n, gl.getAttribLocation(prog, n)]));
+}
+
+function setTexParams(gl, wrap, filter) {
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+}
+
+function createTexture(gl, size, useFloat) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const [ifmt, fmt, type] = useFloat
     ? [gl.RGBA32F, gl.RGBA, gl.FLOAT]
     : [gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE];
-  gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, N, N, 0, fmt, tp, null);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  return t;
+  gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, size, size, 0, fmt, type, null);
+  setTexParams(gl, gl.CLAMP_TO_EDGE, gl.NEAREST);
+  return tex;
+}
+
+function toggleAttribs(gl, enable, ...ids) {
+  const method = enable ? 'enableVertexAttribArray' : 'disableVertexAttribArray';
+  for (const id of ids) if (id >= 0) gl[method](id);
+}
+
+function beginPass(gl, fbo, size, { stencil = false } = {}) {
+  gl.viewport(0, 0, size, size);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.disable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+  gl.disable(gl.BLEND);
+  gl.clearColor(0, 0, 0, 0);
+  if (stencil) {
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilMask(0xFF);
+    gl.clearStencil(0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+  } else {
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+}
+
+function drawQuad(gl, quadBuf, posAttrib) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+  gl.enableVertexAttribArray(posAttrib);
+  gl.vertexAttribPointer(posAttrib, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function saveGlState(gl) {
+  return {
+    fbo:     gl.getParameter(gl.FRAMEBUFFER_BINDING),
+    vp:      gl.getParameter(gl.VIEWPORT),
+    depth:   gl.isEnabled(gl.DEPTH_TEST),
+    depthW:  gl.getParameter(gl.DEPTH_WRITEMASK),
+    blend:   gl.isEnabled(gl.BLEND),
+    stencil: gl.isEnabled(gl.STENCIL_TEST),
+  };
+}
+
+function restoreGlState(gl, s) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, s.fbo);
+  gl.viewport(s.vp[0], s.vp[1], s.vp[2], s.vp[3]);
+  gl.depthMask(s.depthW);
+  gl[s.depth   ? 'enable' : 'disable'](gl.DEPTH_TEST);
+  gl[s.blend   ? 'enable' : 'disable'](gl.BLEND);
+  gl[s.stencil ? 'enable' : 'disable'](gl.STENCIL_TEST);
 }
 
 // ── Layer ───────────────────────────────────────────────────────────
@@ -154,62 +219,30 @@ export class AOShadowLayer {
     this._map = map;
     const N = this._sdfRes;
 
-    // shadow mask program (binary stenciled output)
-    this._sp = mkProg(gl, SHAD_VS, SHAD_FS);
-    this._su = {
-      matrix:    gl.getUniformLocation(this._sp, 'u_matrix'),
-      shadowOff: gl.getUniformLocation(this._sp, 'u_shadowOff'),
-      hScale:    gl.getUniformLocation(this._sp, 'u_heightScale'),
-    };
-    this._sa = {
-      pos:  gl.getAttribLocation(this._sp, 'a_pos'),
-      norm: gl.getAttribLocation(this._sp, 'a_normal_ed'),
-      ht:   gl.getAttribLocation(this._sp, 'a_height'),
-    };
+    this._shadowProg     = linkProgram(gl, SHAD_VS, SHAD_FS);
+    this._shadowUniforms = uniformLocs(gl, this._shadowProg, ['u_matrix', 'u_shadowOff', 'u_heightScale']);
+    this._shadowAttribs  = attribLocs(gl, this._shadowProg, ['a_pos', 'a_normal_ed', 'a_height']);
 
-    // seed program
-    this._seedP = mkProg(gl, SEED_VS, SEED_FS);
-    this._seedU = {
-      matrix: gl.getUniformLocation(this._seedP, 'u_matrix'),
-      res:    gl.getUniformLocation(this._seedP, 'u_res'),
-    };
-    this._seedA = { pos: gl.getAttribLocation(this._seedP, 'a_pos') };
+    this._seedProg     = linkProgram(gl, SEED_VS, SEED_FS);
+    this._seedUniforms = uniformLocs(gl, this._seedProg, ['u_matrix', 'u_res']);
+    this._seedAttribs  = attribLocs(gl, this._seedProg, ['a_pos']);
 
-    // JFA program
-    this._jfaP = mkProg(gl, JFA_VS, JFA_FS);
-    this._jfaU = {
-      tex:    gl.getUniformLocation(this._jfaP, 'u_tex'),
-      stride: gl.getUniformLocation(this._jfaP, 'u_stride'),
-      texel:  gl.getUniformLocation(this._jfaP, 'u_texel'),
-    };
-    this._jfaA = { pos: gl.getAttribLocation(this._jfaP, 'a_pos') };
+    this._jfaProg     = linkProgram(gl, JFA_VS, JFA_FS);
+    this._jfaUniforms = uniformLocs(gl, this._jfaProg, ['u_tex', 'u_stride', 'u_texel']);
+    this._jfaAttribs  = attribLocs(gl, this._jfaProg, ['a_pos']);
 
-    // combined composite program (blur built in)
-    this._compP = mkProg(gl, JFA_VS, COMP_FS);
-    this._compU = {
-      sdf:         gl.getUniformLocation(this._compP, 'u_sdf'),
-      shadow:      gl.getUniformLocation(this._compP, 'u_shadow'),
-      radius:      gl.getUniformLocation(this._compP, 'u_radius'),
-      intensity:   gl.getUniformLocation(this._compP, 'u_intensity'),
-      shadowAlpha: gl.getUniformLocation(this._compP, 'u_shadowAlpha'),
-      offset:      gl.getUniformLocation(this._compP, 'u_offset'),
-      blurStep:    gl.getUniformLocation(this._compP, 'u_blurStep'),
-    };
-    this._compA = { pos: gl.getAttribLocation(this._compP, 'a_pos') };
+    this._compProg     = linkProgram(gl, JFA_VS, COMP_FS);
+    this._compUniforms = uniformLocs(gl, this._compProg, ['u_sdf', 'u_shadow', 'u_radius', 'u_intensity', 'u_shadowAlpha', 'u_offset', 'u_blurStep']);
+    this._compAttribs  = attribLocs(gl, this._compProg, ['a_pos']);
 
     // textures: [0],[1] for JFA ping-pong, [2] for shadow mask
     this._useFloat = !!gl.getExtension('EXT_color_buffer_float');
-    this._tex = [
-      mkTex(gl, N, this._useFloat),
-      mkTex(gl, N, this._useFloat),
-      mkTex(gl, N, false),
-    ];
+    this._tex = [createTexture(gl, N, this._useFloat), createTexture(gl, N, this._useFloat), createTexture(gl, N, false)];
     gl.bindTexture(gl.TEXTURE_2D, this._tex[2]);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    setTexParams(gl, gl.CLAMP_TO_EDGE, gl.LINEAR);
 
     // FBOs: [0],[1] for JFA, [2] for shadow mask + stencil
-    this._fbo = [gl.createFramebuffer(), gl.createFramebuffer(), gl.createFramebuffer()];
+    this._fbo = Array.from({ length: 3 }, () => gl.createFramebuffer());
     for (let i = 0; i < 3; i++) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._fbo[i]);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this._tex[i], 0);
@@ -222,215 +255,205 @@ export class AOShadowLayer {
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, this._stencilRB);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    this._quad = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._quad);
+    this._quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._quadBuf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
   }
 
-  /* ── shared tile access ── */
-  _src() {
+  /* ── tile data access ── */
+
+  _resolveSource() {
     if (!this._sourceId) {
-      const l = this._map.getLayer(this._layerId);
-      if (l) this._sourceId = l.source || l.sourceLayer;
+      const layer = this._map.getLayer(this._layerId);
+      if (layer) this._sourceId = layer.source || layer.sourceLayer;
     }
-    const s = this._map.style;
-    return s.tileManagers?.[this._sourceId] || s.sourceCaches?.[this._sourceId] || null;
-  }
-  _mat(c) {
-    try { return this._map.transform.calculatePosMatrix(c); } catch {
-      try {
-        return this._map.transform.getProjectionData(
-          { overscaledTileID: c, applyTerrainMatrix: true })?.mainMatrix;
-      } catch { return null; }
-    }
-  }
-  _hBuf(bucket) {
-    try {
-      const cfg = bucket.programConfigurations?.programConfigurations?.[this._layerId];
-      if (!cfg?._buffers) return null;
-      for (const b of cfg._buffers)
-        if (b.attributes?.some(a => a.name === 'a_height')) return b;
-      return null;
-    } catch { return null; }
+    const style = this._map.style;
+    return style.tileManagers?.[this._sourceId] || style.sourceCaches?.[this._sourceId] || null;
   }
 
-  /* ── render orchestrator ── */
-  render(gl) {
-    if (this._map.getZoom() < this._minZoom) return;
-    const src = this._src(), layer = this._map.getLayer(this._layerId);
-    if (!src || !layer) return;
-    let coords;
-    try { coords = src.getVisibleCoordinates().reverse(); } catch { return; }
-    if (!coords.length) return;
+  _tileMatrix(coord) {
+    const xf = this._map.transform;
+    try { return xf.calculatePosMatrix(coord); } catch { /* v5 path below */ }
+    try { return xf.getProjectionData({ overscaledTileID: coord, applyTerrainMatrix: true })?.mainMatrix; }
+    catch { return null; }
+  }
 
-    const prevFBO = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-    const prevVP  = gl.getParameter(gl.VIEWPORT);
-    const prevDT  = gl.isEnabled(gl.DEPTH_TEST);
-    const prevDM  = gl.getParameter(gl.DEPTH_WRITEMASK);
-    const prevBL  = gl.isEnabled(gl.BLEND);
-    const prevST  = gl.isEnabled(gl.STENCIL_TEST);
-    gl.disable(gl.RASTERIZER_DISCARD);
+  _heightBuffer(bucket) {
+    const cfg = bucket.programConfigurations?.programConfigurations?.[this._layerId];
+    if (!cfg?._buffers) return null;
+    return cfg._buffers.find(b => b.attributes?.some(a => a.name === 'a_height')) ?? null;
+  }
 
+  _collectTiles(source, layer, coords) {
     const tiles = [];
     for (const coord of coords) {
       let tile, bucket;
-      try { tile = src.getTile(coord); bucket = tile?.getBucket(layer); } catch { continue; }
+      try { tile = source.getTile(coord); bucket = tile?.getBucket(layer); } catch { continue; }
       if (!bucket) continue;
-      const m = this._mat(coord);
+      const m = this._tileMatrix(coord);
       if (!m) continue;
-      tiles.push({ coord, tile, bucket, m: m instanceof Float32Array ? m : new Float32Array(m) });
+      tiles.push({ coord, tile, bucket, matrix: m instanceof Float32Array ? m : new Float32Array(m) });
     }
+    return tiles;
+  }
 
+  /* ── render orchestrator ── */
+
+  render(gl) {
+    if (this._map.getZoom() < this._minZoom) return;
+    const source = this._resolveSource();
+    const layer = this._map.getLayer(this._layerId);
+    if (!source || !layer) return;
+
+    let coords;
+    try { coords = source.getVisibleCoordinates().reverse(); } catch { return; }
+    if (!coords.length) return;
+
+    const saved = saveGlState(gl);
+    gl.disable(gl.RASTERIZER_DISCARD);
+
+    const tiles = this._collectTiles(source, layer, coords);
     this._shadowPass(gl, tiles);
     this._seedPass(gl, tiles);
     this._jfaPass(gl);
-    this._compPass(gl, prevFBO, prevVP);
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFBO);
-    gl.viewport(prevVP[0], prevVP[1], prevVP[2], prevVP[3]);
-    if (prevDT) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(prevDM);
-    if (prevBL) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
-    if (prevST) gl.enable(gl.STENCIL_TEST); else gl.disable(gl.STENCIL_TEST);
+    this._compPass(gl, saved);
+    restoreGlState(gl, saved);
   }
 
   /* ── 1. shadow mask → FBO[2] with stencil (no overlap) ── */
+
   _shadowPass(gl, tiles) {
-    const N = this._sdfRes;
-    gl.viewport(0, 0, N, N);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._fbo[2]);
-    gl.disable(gl.DEPTH_TEST); gl.depthMask(false); gl.disable(gl.BLEND);
+    const sa = this._shadowAttribs;
+    const su = this._shadowUniforms;
 
-    gl.enable(gl.STENCIL_TEST);
-    gl.stencilMask(0xFF);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clearStencil(0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
-
+    beginPass(gl, this._fbo[2], this._sdfRes, { stencil: true });
     gl.stencilFunc(gl.EQUAL, 0, 0xFF);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
 
-    gl.useProgram(this._sp);
-    gl.uniform1f(this._su.hScale, this._heightScale);
+    gl.useProgram(this._shadowProg);
+    gl.uniform1f(su.u_heightScale, this._heightScale);
 
-    const S = 12;
-    for (const { coord, tile, bucket, m } of tiles) {
-      gl.uniformMatrix4fv(this._su.matrix, false, m);
+    for (const { coord, tile, bucket, matrix } of tiles) {
+      gl.uniformMatrix4fv(su.u_matrix, false, matrix);
       const zf = Math.pow(2, coord.overscaledZ) / tile.tileSize / 8;
-      gl.uniform2f(this._su.shadowOff, this.shadowOffset[0] * zf, -this.shadowOffset[1] * zf);
-      const hb = this._hBuf(bucket);
-      if (!hb) { gl.disableVertexAttribArray(this._sa.ht); gl.vertexAttrib1f(this._sa.ht, this._height); }
-      else gl.enableVertexAttribArray(this._sa.ht);
-      gl.enableVertexAttribArray(this._sa.pos);
-      gl.enableVertexAttribArray(this._sa.norm);
-      bucket.indexBuffer.bind();
-      for (const seg of bucket.segments.get()) {
-        const off = seg.vertexOffset * S;
-        gl.bindBuffer(gl.ARRAY_BUFFER, bucket.layoutVertexBuffer.buffer);
-        gl.vertexAttribPointer(this._sa.pos, 2, gl.SHORT, false, S, off);
-        gl.vertexAttribPointer(this._sa.norm, 4, gl.SHORT, false, S, off + 4);
-        if (hb) { hb.bind(); gl.vertexAttribPointer(this._sa.ht, 1, gl.FLOAT, false, 4, seg.vertexOffset * 4); }
-        gl.drawElements(gl.TRIANGLES, seg.primitiveLength * 3, gl.UNSIGNED_SHORT, seg.primitiveOffset * 3 * 2);
-      }
-    }
-    gl.disableVertexAttribArray(this._sa.ht);
-    gl.disableVertexAttribArray(this._sa.norm);
-    gl.disableVertexAttribArray(this._sa.pos);
-    gl.disable(gl.STENCIL_TEST);
-  }
+      gl.uniform2f(su.u_shadowOff, this.shadowOffset[0] * zf, -this.shadowOffset[1] * zf);
 
-  /* ── 2. seed footprints → FBO ── */
-  _seedPass(gl, tiles) {
-    const N = this._sdfRes;
-    gl.viewport(0, 0, N, N);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._fbo[0]);
-    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.disable(gl.DEPTH_TEST); gl.depthMask(false); gl.disable(gl.BLEND);
-    gl.useProgram(this._seedP);
-    gl.uniform2f(this._seedU.res, N, N);
+      const hb = this._heightBuffer(bucket);
+      if (!hb) { gl.disableVertexAttribArray(sa.a_height); gl.vertexAttrib1f(sa.a_height, this._height); }
+      else gl.enableVertexAttribArray(sa.a_height);
+      toggleAttribs(gl, true, sa.a_pos, sa.a_normal_ed);
 
-    const S = 12;
-    for (const { bucket, m } of tiles) {
-      gl.uniformMatrix4fv(this._seedU.matrix, false, m);
-      gl.enableVertexAttribArray(this._seedA.pos);
       gl.bindBuffer(gl.ARRAY_BUFFER, bucket.layoutVertexBuffer.buffer);
       bucket.indexBuffer.bind();
       for (const seg of bucket.segments.get()) {
-        gl.vertexAttribPointer(this._seedA.pos, 2, gl.SHORT, false, S, seg.vertexOffset * S);
-        gl.drawElements(gl.TRIANGLES, seg.primitiveLength * 3, gl.UNSIGNED_SHORT, seg.primitiveOffset * 3 * 2);
+        const byteOff = seg.vertexOffset * LAYOUT_STRIDE;
+        gl.vertexAttribPointer(sa.a_pos, 2, gl.SHORT, false, LAYOUT_STRIDE, byteOff);
+        gl.vertexAttribPointer(sa.a_normal_ed, 4, gl.SHORT, false, LAYOUT_STRIDE, byteOff + 4);
+        if (hb) { hb.bind(); gl.vertexAttribPointer(sa.a_height, 1, gl.FLOAT, false, 4, seg.vertexOffset * 4); }
+        gl.drawElements(gl.TRIANGLES, seg.primitiveLength * 3, gl.UNSIGNED_SHORT, seg.primitiveOffset * 6);
+
+      }
+    }
+    toggleAttribs(gl, false, sa.a_height, sa.a_normal_ed, sa.a_pos);
+    gl.disable(gl.STENCIL_TEST);
+  }
+
+  /* ── 2. seed footprints → FBO[0] ── */
+
+  _seedPass(gl, tiles) {
+    const su = this._seedUniforms;
+    const posAttr = this._seedAttribs.a_pos;
+
+    beginPass(gl, this._fbo[0], this._sdfRes);
+    gl.useProgram(this._seedProg);
+    gl.uniform2f(su.u_res, this._sdfRes, this._sdfRes);
+
+    for (const { bucket, matrix } of tiles) {
+      gl.uniformMatrix4fv(su.u_matrix, false, matrix);
+      gl.enableVertexAttribArray(posAttr);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bucket.layoutVertexBuffer.buffer);
+      bucket.indexBuffer.bind();
+      for (const seg of bucket.segments.get()) {
+        gl.vertexAttribPointer(posAttr, 2, gl.SHORT, false, LAYOUT_STRIDE, seg.vertexOffset * LAYOUT_STRIDE);
+        gl.drawElements(gl.TRIANGLES, seg.primitiveLength * 3, gl.UNSIGNED_SHORT, seg.primitiveOffset * 6);
+
       }
     }
     this._readIdx = 0;
   }
 
   /* ── 3. JFA passes → FBO ping-pong ── */
+
   _jfaPass(gl) {
     const N = this._sdfRes;
-    gl.useProgram(this._jfaP);
-    gl.uniform2f(this._jfaU.texel, 1 / N, 1 / N);
-    gl.uniform1i(this._jfaU.tex, 0);
-    let read = 0, stride = Math.floor(N / 2);
-    while (stride >= 1) {
+    const ju = this._jfaUniforms;
+    const posAttr = this._jfaAttribs.a_pos;
+
+    gl.useProgram(this._jfaProg);
+    gl.uniform2f(ju.u_texel, 1 / N, 1 / N);
+    gl.uniform1i(ju.u_tex, 0);
+
+    let read = 0;
+    for (let stride = N >> 1; stride >= 1; stride >>= 1) {
       const write = 1 - read;
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._fbo[write]);
-      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this._tex[read]);
-      gl.uniform1f(this._jfaU.stride, stride);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this._quad);
-      gl.enableVertexAttribArray(this._jfaA.pos);
-      gl.vertexAttribPointer(this._jfaA.pos, 2, gl.FLOAT, false, 0, 0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.uniform1f(ju.u_stride, stride);
+      drawQuad(gl, this._quadBuf, posAttr);
       read = write;
-      stride = Math.floor(stride / 2);
     }
     this._readIdx = read;
   }
 
   /* ── 4. combined shadow + AO composite → screen ── */
-  _compPass(gl, prevFBO, prevVP) {
-    gl.viewport(prevVP[0], prevVP[1], prevVP[2], prevVP[3]);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFBO);
-    gl.useProgram(this._compP);
 
-    const vw = prevVP[2], vh = prevVP[3];
-    const N = this._sdfRes;
+  _compPass(gl, saved) {
+    const cu = this._compUniforms;
+    const vp = saved.vp;
+
+    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, saved.fbo);
+    gl.useProgram(this._compProg);
+
+    const vw = vp[2], vh = vp[3];
     const zoom = this._map.getZoom();
     const t = Math.min(Math.max((zoom - this._minZoom) / (this._maxZoom - this._minZoom), 0), 1);
-    const rPx = this.aoRadiusMin + t * (this.aoRadiusMax - this.aoRadiusMin);
-    gl.uniform1f(this._compU.radius, Math.min(rPx / Math.max(vw, vh), 0.2));
-    gl.uniform1f(this._compU.intensity, this.aoIntensity);
-    gl.uniform1f(this._compU.shadowAlpha, this.shadowColor[3]);
+    const radiusPx = this.aoRadiusMin + t * (this.aoRadiusMax - this.aoRadiusMin);
+    gl.uniform1f(cu.u_radius, Math.min(radiusPx / Math.max(vw, vh), 0.2));
+    gl.uniform1f(cu.u_intensity, this.aoIntensity);
+    gl.uniform1f(cu.u_shadowAlpha, this.shadowColor[3]);
 
-    const step = this.shadowBlur / N;
-    gl.uniform2f(this._compU.blurStep, step, step);
+    const blurStep = this.shadowBlur / this._sdfRes;
+    gl.uniform2f(cu.u_blurStep, blurStep, blurStep);
 
     const bearing = this._map.getBearing() * Math.PI / 180;
-    const cos = Math.cos(bearing), sin = Math.sin(bearing);
+    const c = Math.cos(bearing), s = Math.sin(bearing);
     const [ox, oy, oz] = this.aoOffset;
-    gl.uniform2f(this._compU.offset, (ox * cos - oy * sin) / vw, ((ox * sin + oy * cos) + (oz ?? 0)) / vh);
+    gl.uniform2f(cu.u_offset, (ox * c - oy * s) / vw, ((ox * s + oy * c) + (oz ?? 0)) / vh);
 
-    gl.uniform1i(this._compU.sdf, 0);
-    gl.uniform1i(this._compU.shadow, 1);
+    gl.uniform1i(cu.u_sdf, 0);
+    gl.uniform1i(cu.u_shadow, 1);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this._tex[this._readIdx]);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this._tex[2]);
 
-    gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
-    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._quad);
-    gl.enableVertexAttribArray(this._compA.pos);
-    gl.vertexAttribPointer(this._compA.pos, 2, gl.FLOAT, false, 0, 0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    drawQuad(gl, this._quadBuf, this._compAttribs.a_pos);
   }
 
   onRemove(_map, gl) {
-    [this._sp, this._seedP, this._jfaP, this._compP].forEach(p => gl.deleteProgram(p));
+    [this._shadowProg, this._seedProg, this._jfaProg, this._compProg].forEach(p => gl.deleteProgram(p));
     this._fbo.forEach(f => gl.deleteFramebuffer(f));
     this._tex.forEach(t => gl.deleteTexture(t));
     gl.deleteRenderbuffer(this._stencilRB);
-    gl.deleteBuffer(this._quad);
+    gl.deleteBuffer(this._quadBuf);
   }
 }

@@ -56,6 +56,14 @@ A five-part technical explainer lives in [`docs/blog/`](docs/blog/):
 
 Or read the [full merged article](docs/blog/technical-explainer-blog.md).
 
+## Performance
+
+CPU overhead is negligible — typically **0.4–0.6 ms per frame** (under 3% of a 16.6 ms frame budget at 60 fps). The shadow pass is the only measurable cost at ~0.05 ms avg; seed, JFA, and composite are effectively free. Peak spikes of 6–13 ms are caused by browser GC or MapLibre tile decode, not this plugin. Tested at zoom 15–18 with 2–5 visible tiles and 90k–450k triangles per frame.
+
+### GPU Resources
+
+~**40 MB** VRAM at default `sdfResolution: 1024` (3 textures + stencil renderbuffer). Falls to ~12 MB without float texture support, or ~10 MB at `sdfResolution: 512`. ~35 draw calls/frame, ~10 FBO switches (JFA ping-pong). Zero geometry uploads — reuses MapLibre's existing buffers. All shaders are GLSL ES 1.0. For mobile ports, use `sdfResolution: 512` and consider RGBA16F instead of RGBA32F for JFA textures.
+
 ## License
 
 MIT
