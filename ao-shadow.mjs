@@ -3,7 +3,13 @@
  * shadows in a single MapLibre CustomLayerInterface.
  * Compatible with MapLibre GL JS v5.x.
  *
- * Pipeline: shadow stencil → seed → JFA → combined composite (with blur).
+ * Pipeline: shadow stencil → heightmap → seed → JFA → combined composite
+ * (with blur + screen-space contact-shadow ray march).
+ *
+ * Contact shadows (issue #2): inspired by Bevy #16164 → Bend Studio's
+ * screen-space shadows (GDC "Inside Bend"). A 2.5D city is a heightfield,
+ * so instead of a depth buffer we rasterize a building HEIGHTMAP and
+ * ray-march it toward the sun in the composite pass.
  */
 
 // ── Shadow shaders ──────────────────────────────────────────────────
@@ -22,6 +28,23 @@ const SHAD_VS = `
 const SHAD_FS = `
   precision highp float;
   void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); }`;
+
+// ── Heightmap: rasterise buildings → tallest height (m) per texel ───
+// Combined with gl.MAX blending so roof beats wall where they overlap.
+const HMAP_VS = `
+  uniform mat4 u_matrix;
+  attribute vec2 a_pos;
+  attribute float a_height;
+  varying float v_h;
+  void main() {
+    v_h = max(0.0, a_height);
+    gl_Position = u_matrix * vec4(a_pos, 0.0, 1.0);
+  }`;
+const HMAP_FS = `
+  precision highp float;
+  uniform float u_maxHeight;
+  varying float v_h;
+  void main() { gl_FragColor = vec4(clamp(v_h / u_maxHeight, 0.0, 1.0), 0.0, 0.0, 1.0); }`;
 
 // ── AO seed: rasterise footprints → store screen coords ─────────────
 const SEED_VS = `
@@ -62,12 +85,42 @@ const JFA_FS = `
   }`;
 
 // ── Combined composite: blurred shadow mask + AO from SDF ───────────
+// Optional 3rd term: screen-space contact shadows. March a ray from the
+// receiver surface (height h0 from the heightmap) toward the sun; the
+// pixel is occluded if any sampled building top rises above the ray.
+// (Bend Studio screen-space shadows, adapted from depth → heightfield.)
+const COMP_MAX_STEPS = 32;
 const COMP_FS = `
   precision highp float;
-  uniform sampler2D u_sdf, u_shadow;
+  uniform sampler2D u_sdf, u_shadow, u_hmap;
   uniform float u_radius, u_intensity, u_shadowAlpha;
   uniform vec2 u_offset, u_blurStep;
+  // contact shadow uniforms
+  uniform float u_contactOn, u_contactAlpha, u_tanElev, u_maxHeight;
+  uniform float u_mpp, u_steps, u_maxDistPx, u_biasPx;
+  uniform vec2 u_sunDir, u_vp;
   varying vec2 v_uv;
+
+  float contactShadow() {
+    if (u_contactOn < 0.5) return 0.0;
+    float h0 = texture2D(u_hmap, v_uv).r * u_maxHeight;   // receiver height (m)
+    float stepPx = u_maxDistPx / u_steps;
+    float t = u_biasPx;
+    for (int i = 0; i < ${COMP_MAX_STEPS}; i++) {
+      if (float(i) >= u_steps) break;
+      t += stepPx;
+      vec2 uv = v_uv + u_sunDir * (t / u_vp);
+      if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+      float H = texture2D(u_hmap, uv).r * u_maxHeight;
+      float rayH = h0 + t * u_mpp * u_tanElev;
+      if (H > rayH) {
+        // fade with distance so long shadows dissolve softly
+        return u_contactAlpha * (1.0 - t / u_maxDistPx);
+      }
+    }
+    return 0.0;
+  }
+
   void main() {
     float sh = 0.0, sw = 0.0;
     for (int dy = -2; dy <= 2; dy++)
@@ -87,7 +140,8 @@ const COMP_FS = `
       if (d < u_radius)
         ao = exp(-3.0 * d / u_radius) * u_intensity;
     }
-    float combined = 1.0 - (1.0 - shadow) * (1.0 - ao);
+    float contact = contactShadow();
+    float combined = 1.0 - (1.0 - shadow) * (1.0 - ao) * (1.0 - contact);
     if (combined < 0.001) discard;
     gl_FragColor = vec4(0.0, 0.0, 0.0, combined);
   }`;
@@ -213,6 +267,15 @@ export class AOShadowLayer {
     this._maxZoom = opts.maxZoom ?? 20;
     this.aoIntensity = opts.aoIntensity ?? 0.80;
     this.aoOffset = opts.aoOffset ?? [0, -2, -4];
+
+    // contact shadows (screen-space heightmap ray march)
+    this.contactShadows = opts.contactShadows ?? false;
+    this.sunElevation = opts.sunElevation ?? 30;        // degrees above horizon
+    this.contactMaxDist = opts.contactMaxDist ?? 250;   // march distance, screen px
+    this.contactSteps = opts.contactSteps ?? 24;        // ≤ COMP_MAX_STEPS (32)
+    this.contactIntensity = opts.contactIntensity ?? 0.6;
+    this.contactBias = opts.contactBias ?? 3;           // self-shadow bias, px
+    this.maxHeight = opts.maxHeight ?? 300;             // heightmap range, meters
   }
 
   onAdd(map, gl) {
@@ -232,18 +295,25 @@ export class AOShadowLayer {
     this._jfaAttribs  = attribLocs(gl, this._jfaProg, ['a_pos']);
 
     this._compProg     = linkProgram(gl, JFA_VS, COMP_FS);
-    this._compUniforms = uniformLocs(gl, this._compProg, ['u_sdf', 'u_shadow', 'u_radius', 'u_intensity', 'u_shadowAlpha', 'u_offset', 'u_blurStep']);
+    this._compUniforms = uniformLocs(gl, this._compProg, ['u_sdf', 'u_shadow', 'u_hmap', 'u_radius', 'u_intensity', 'u_shadowAlpha', 'u_offset', 'u_blurStep',
+      'u_contactOn', 'u_contactAlpha', 'u_tanElev', 'u_maxHeight', 'u_mpp', 'u_steps', 'u_maxDistPx', 'u_biasPx', 'u_sunDir', 'u_vp']);
     this._compAttribs  = attribLocs(gl, this._compProg, ['a_pos']);
 
-    // textures: [0],[1] for JFA ping-pong, [2] for shadow mask
-    this._useFloat = !!gl.getExtension('EXT_color_buffer_float');
-    this._tex = [createTexture(gl, N, this._useFloat), createTexture(gl, N, this._useFloat), createTexture(gl, N, false)];
-    gl.bindTexture(gl.TEXTURE_2D, this._tex[2]);
-    setTexParams(gl, gl.CLAMP_TO_EDGE, gl.LINEAR);
+    this._hmapProg     = linkProgram(gl, HMAP_VS, HMAP_FS);
+    this._hmapUniforms = uniformLocs(gl, this._hmapProg, ['u_matrix', 'u_maxHeight']);
+    this._hmapAttribs  = attribLocs(gl, this._hmapProg, ['a_pos', 'a_height']);
 
-    // FBOs: [0],[1] for JFA, [2] for shadow mask + stencil
-    this._fbo = Array.from({ length: 3 }, () => gl.createFramebuffer());
-    for (let i = 0; i < 3; i++) {
+    // textures: [0],[1] for JFA ping-pong, [2] for shadow mask, [3] heightmap
+    this._useFloat = !!gl.getExtension('EXT_color_buffer_float');
+    this._tex = [createTexture(gl, N, this._useFloat), createTexture(gl, N, this._useFloat), createTexture(gl, N, false), createTexture(gl, N, false)];
+    for (const i of [2, 3]) {
+      gl.bindTexture(gl.TEXTURE_2D, this._tex[i]);
+      setTexParams(gl, gl.CLAMP_TO_EDGE, gl.LINEAR);
+    }
+
+    // FBOs: [0],[1] for JFA, [2] for shadow mask + stencil, [3] heightmap
+    this._fbo = Array.from({ length: 4 }, () => gl.createFramebuffer());
+    for (let i = 0; i < 4; i++) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._fbo[i]);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this._tex[i], 0);
     }
@@ -314,10 +384,47 @@ export class AOShadowLayer {
 
     const tiles = this._collectTiles(source, layer, coords);
     this._shadowPass(gl, tiles);
+    if (this.contactShadows) this._heightmapPass(gl, tiles);
     this._seedPass(gl, tiles);
     this._jfaPass(gl);
     this._compPass(gl, saved);
     restoreGlState(gl, saved);
+  }
+
+  /* ── 1b. heightmap → FBO[3] with MAX blend (tallest wins) ── */
+
+  _heightmapPass(gl, tiles) {
+    const ha = this._hmapAttribs;
+    const hu = this._hmapUniforms;
+
+    beginPass(gl, this._fbo[3], this._sdfRes);
+    gl.useProgram(this._hmapProg);
+    gl.uniform1f(hu.u_maxHeight, this.maxHeight);
+
+    // MAX blending: where wall and roof texels overlap, the roof (taller
+    // height) wins — gives us a clean top-down heightfield of the city.
+    gl.enable(gl.BLEND);
+    gl.blendEquation(gl.MAX);
+    gl.blendFunc(gl.ONE, gl.ONE);
+
+    for (const { bucket, matrix } of tiles) {
+      gl.uniformMatrix4fv(hu.u_matrix, false, matrix);
+      const hb = this._heightBuffer(bucket);
+      if (!hb) { gl.disableVertexAttribArray(ha.a_height); gl.vertexAttrib1f(ha.a_height, this._height); }
+      else gl.enableVertexAttribArray(ha.a_height);
+      toggleAttribs(gl, true, ha.a_pos);
+
+      bucket.indexBuffer.bind();
+      for (const seg of bucket.segments.get()) {
+        const byteOff = seg.vertexOffset * LAYOUT_STRIDE;
+        gl.bindBuffer(gl.ARRAY_BUFFER, bucket.layoutVertexBuffer.buffer);
+        gl.vertexAttribPointer(ha.a_pos, 2, gl.SHORT, false, LAYOUT_STRIDE, byteOff);
+        if (hb) { hb.bind(); gl.vertexAttribPointer(ha.a_height, 1, gl.FLOAT, false, 4, seg.vertexOffset * 4); }
+        gl.drawElements(gl.TRIANGLES, seg.primitiveLength * 3, gl.UNSIGNED_SHORT, seg.primitiveOffset * 6);
+      }
+    }
+    toggleAttribs(gl, false, ha.a_height, ha.a_pos);
+    gl.disable(gl.BLEND);
   }
 
   /* ── 1. shadow mask → FBO[2] with stencil (no overlap) ── */
@@ -434,12 +541,36 @@ export class AOShadowLayer {
     const [ox, oy, oz] = this.aoOffset;
     gl.uniform2f(cu.u_offset, (ox * c - oy * s) / vw, ((ox * s + oy * c) + (oz ?? 0)) / vh);
 
+    // ── contact shadow uniforms ──
+    // Shadow-fall vector is authored in tile space (same convention as the
+    // shadow VS: (sx, -sy)). Rotate map→screen by bearing, then flip to
+    // point TOWARD the sun for the march.
+    const fx = this.shadowOffset[0], fy = -this.shadowOffset[1];
+    const dx = fx * c - fy * s, dy = fx * s + fy * c;
+    const len = Math.hypot(dx, dy) || 1;
+    gl.uniform2f(cu.u_sunDir, -dx / len, -dy / len);
+    gl.uniform2f(cu.u_vp, vw, vh);
+    gl.uniform1f(cu.u_contactOn, this.contactShadows ? 1 : 0);
+    gl.uniform1f(cu.u_contactAlpha, this.contactIntensity);
+    gl.uniform1f(cu.u_tanElev, Math.tan(this.sunElevation * Math.PI / 180));
+    gl.uniform1f(cu.u_maxHeight, this.maxHeight);
+    gl.uniform1f(cu.u_steps, Math.min(this.contactSteps, COMP_MAX_STEPS));
+    gl.uniform1f(cu.u_maxDistPx, this.contactMaxDist);
+    gl.uniform1f(cu.u_biasPx, this.contactBias);
+    // meters per screen pixel (Web Mercator, ignores pitch foreshortening)
+    const lat = this._map.getCenter().lat * Math.PI / 180;
+    const mpp = 40075016.686 * Math.cos(lat) / (512 * Math.pow(2, this._map.getZoom()));
+    gl.uniform1f(cu.u_mpp, mpp);
+
     gl.uniform1i(cu.u_sdf, 0);
     gl.uniform1i(cu.u_shadow, 1);
+    gl.uniform1i(cu.u_hmap, 2);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this._tex[this._readIdx]);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this._tex[2]);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this._tex[3]);
 
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
@@ -450,7 +581,7 @@ export class AOShadowLayer {
   }
 
   onRemove(_map, gl) {
-    [this._shadowProg, this._seedProg, this._jfaProg, this._compProg].forEach(p => gl.deleteProgram(p));
+    [this._shadowProg, this._seedProg, this._jfaProg, this._compProg, this._hmapProg].forEach(p => gl.deleteProgram(p));
     this._fbo.forEach(f => gl.deleteFramebuffer(f));
     this._tex.forEach(t => gl.deleteTexture(t));
     gl.deleteRenderbuffer(this._stencilRB);
