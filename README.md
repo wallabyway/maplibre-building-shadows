@@ -4,7 +4,9 @@ MapLibre's `fill-extrusion` layer gives you 3D buildings, but they hover above t
 
 **[Live Demo](https://wallabyway.github.io/maplibre-building-shadows/)**
 
-![Screenshot](docs/screenshot1.jpg)
+![Screenshot](docs/screenshot0.jpg)
+
+![Screenshot1](docs/screenshot1.jpg)
 
 ![Zoomed out — scales to the whole scene](docs/screenshot2.jpg)
 
