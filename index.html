@@ -3,7 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AO + Shadow — Combined</title>
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <title>Wall Shadow — Combined (plan D + E)</title>
   <link href="https://unpkg.com/maplibre-gl@5.20.2/dist/maplibre-gl.css" rel="stylesheet" />
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -15,29 +18,31 @@
       box-shadow: 0 2px 8px rgba(0,0,0,0.15); min-width: 250px;
     }
     #controls h4 { margin: 8px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #666; }
-    #controls h4:first-child { margin-top: 0; }
+    #controls h4:first-of-type { margin-top: 0; }
     #controls label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     #controls input[type=range] { flex: 1; }
-    .val { min-width: 40px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+    .val { min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   </style>
 </head>
 <body>
   <div id="controls">
-    <a href="https://github.com/wallabyway/maplibre-building-shadows" target="_blank" style="font-size:12px;color:#0969da;">GitHub</a>
-    <div style="font-weight:600;font-size:13px;margin-bottom:4px;">MapLibre Building Shadows Plugin</div>
-    <h4>Shadow</h4>
+    <div style="font-weight:600;font-size:13px;margin-bottom:4px;">Wall Shadow — Combined</div>
+    <label>Enabled <input type="checkbox" id="wsOn" checked> <span class="val" id="wsOnV">on</span></label>
+
+    <h4>Buildings (plan E)</h4>
+    <label>Wall shade <input type="checkbox" id="wallOn" checked> <span class="val" id="wallOnV">on</span></label>
+    <label>Strength <input type="range" id="wsStr" min="0" max="100" value="50"> <span class="val" id="wsStrV">50%</span></label>
+    <label>Band <input type="range" id="wsFall" min="5" max="100" value="100"> <span class="val" id="wsFallV">100%</span></label>
+
+    <h4>Ground Shadow (plan D)</h4>
+    <label>Ground FX <input type="checkbox" id="gndOn" checked> <span class="val" id="gndOnV">on</span></label>
     <label>Shadow X <input type="range" id="sx" min="-50" max="50" value="-14"> <span class="val" id="sxV">-1.4</span></label>
     <label>Shadow Y <input type="range" id="sy" min="-50" max="50" value="-11"> <span class="val" id="syV">-1.1</span></label>
     <label>H Scale <input type="range" id="hscale" min="10" max="300" value="116"> <span class="val" id="hscaleV">116%</span></label>
     <label>Intensity <input type="range" id="shInt" min="0" max="100" value="60"> <span class="val" id="shIntV">60%</span></label>
     <label>Blur <input type="range" id="sBlur" min="0" max="80" value="20"> <span class="val" id="sBlurV">20</span></label>
-    <h4>Contact Shadows (ray march)</h4>
-    <label>Enabled <input type="checkbox" id="csOn" checked> <span class="val" id="csOnV">on</span></label>
-    <label>Sun Elev <input type="range" id="csElev" min="5" max="75" value="30"> <span class="val" id="csElevV">30°</span></label>
-    <label>Max Dist <input type="range" id="csDist" min="50" max="600" value="250"> <span class="val" id="csDistV">250px</span></label>
-    <label>Steps <input type="range" id="csSteps" min="4" max="32" value="24"> <span class="val" id="csStepsV">24</span></label>
-    <label>CS Intensity <input type="range" id="csInt" min="0" max="100" value="60"> <span class="val" id="csIntV">60%</span></label>
-    <h4>Ambient Occlusion</h4>
+
+    <h4>Ground AO (plan D)</h4>
     <label>Radius Min <input type="range" id="rMin" min="2" max="80" value="30"> <span class="val" id="rMinV">30</span></label>
     <label>Radius Max <input type="range" id="rMax" min="2" max="200" value="120"> <span class="val" id="rMaxV">120</span></label>
     <label>AO Intensity <input type="range" id="aoInt" min="0.05" max="1.50" step="0.05" value="0.80"> <span class="val" id="aoIntV">0.80</span></label>
@@ -49,36 +54,36 @@
 
   <script src="https://unpkg.com/maplibre-gl@5.20.2/dist/maplibre-gl.js"></script>
   <script type="module">
-    import { AOShadowLayer } from './ao-shadow.mjs?v=7';
+    import { WallShadowLayer } from './ao-shadow.mjs';
 
     const SOURCE_ID = 'openfreemap';
     const BUILDINGS = '3d-buildings';
 
-    const layer = new AOShadowLayer({
-      buildingsLayerId: BUILDINGS,
-      sourceId: SOURCE_ID,
-      contactShadows: true,
-    });
+    const shade = new WallShadowLayer({ buildingsLayerId: BUILDINGS, sourceId: SOURCE_ID });
 
     window.map = new maplibregl.Map({
       container: 'map',
       style: 'https://tiles.openfreemap.org/styles/bright',
       center: [-74.0066, 40.7135],
-      zoom: 15.5,
-      pitch: 45,
+      zoom: 16.2,
+      pitch: 55,
       bearing: -17.6,
       canvasContextAttributes: { antialias: true },
     });
 
     const map = window.map;
+    window.shadeLayer = shade;
     map.addControl(new maplibregl.NavigationControl());
 
+    // Ground shadow direction drives the map light, which drives the wall
+    // shading — both effects stay consistent automatically.
+    function syncLight() {
+      const sx = shade.shadowOffset[0], sy = shade.shadowOffset[1];
+      const azimuthal = (Math.atan2(-sx, -sy) * 180 / Math.PI + 360) % 360;
+      map.setLight({ anchor: 'map', position: [1.2, azimuthal, 30], intensity: 0.5 });
+    }
+
     map.on('load', () => {
-      function syncLight() {
-        const sx = layer.shadowOffset[0], sy = layer.shadowOffset[1];
-        const azimuthal = (Math.atan2(-sx, -sy) * 180 / Math.PI + 360) % 360;
-        map.setLight({ anchor: 'map', position: [1.2, azimuthal, 30], intensity: 0.5 });
-      }
       syncLight();
 
       const layers = map.getStyle().layers;
@@ -99,48 +104,58 @@
             0, 'lightgray', 200, 'royalblue', 400, 'lightblue',
           ],
           'fill-extrusion-height': [
-            'interpolate', ['linear'], ['zoom'], 15, 0, 16, ['get', 'render_height'],
+            'interpolate', ['linear'], ['zoom'], 15, 0, 16, ['coalesce', ['get', 'render_height'], 0],
           ],
           'fill-extrusion-base': [
-            'case', ['>=', ['get', 'zoom'], 16], ['get', 'render_min_height'], 0,
+            'case', ['>=', ['get', 'zoom'], 16], ['coalesce', ['get', 'render_min_height'], 0], 0,
           ],
         },
       }, labelLayer);
 
-      map.addLayer(layer, BUILDINGS);
+      // Insert combined layer immediately after the buildings layer, and
+      // suppress MapLibre's own building draw (opacity 0 early-outs
+      // drawFillExtrusion but keeps tiles/buckets alive for us).
+      const styleLayers = map.getStyle().layers;
+      const bIdx = styleLayers.findIndex(l => l.id === BUILDINGS);
+      const afterId = styleLayers[bIdx + 1]?.id;
+      map.addLayer(shade, afterId);
+      const syncOpacity = () => map.setPaintProperty(BUILDINGS, 'fill-extrusion-opacity', shade.wallShade ? 0 : 1);
+      syncOpacity();
 
       const $ = id => document.getElementById(id);
-      function wire(id, valId, suffix, fn) {
+      function wire(id, valId, fmt, fn) {
         const inp = $(id), val = $(valId);
-        const update = () => { val.textContent = inp.value + (suffix || ''); fn(+inp.value); map.triggerRepaint(); };
+        const update = () => { val.textContent = fmt(inp.value); fn(+inp.value); map.triggerRepaint(); };
         inp.addEventListener('input', update);
         update();
       }
-
-      function wireShadowXY(id, valId, idx) {
-        const inp = $(id), val = $(valId);
-        const update = () => {
-          const v = +inp.value / 10;
-          val.textContent = v.toFixed(1);
-          layer.shadowOffset[idx] = v;
-          syncLight();
+      function wireCheck(id, valId, fn) {
+        $(id).addEventListener('change', () => {
+          $(valId).textContent = $(id).checked ? 'on' : 'off';
+          fn($(id).checked);
           map.triggerRepaint();
-        };
-        inp.addEventListener('input', update);
-        update();
+        });
       }
-      wireShadowXY('sx', 'sxV', 0);
-      wireShadowXY('sy', 'syV', 1);
-      wire('hscale', 'hscaleV', '%', v => { layer._heightScale = v / 100; });
-      wire('shInt',  'shIntV',  '%', v => { layer.shadowColor[3] = v / 100; });
-      wire('sBlur', 'sBlurV',  '',  v => { layer.shadowBlur = v / 10; });
 
-      wire('rMin',  'rMinV',  '',  v => { layer.aoRadiusMin = v; });
-      wire('rMax',  'rMaxV',  '',  v => { layer.aoRadiusMax = v; });
-      wire('aoInt', 'aoIntV', '',  v => { layer.aoIntensity = v; });
-      wire('ox',    'oxV',    'px', v => { layer.aoOffset[0] = v; });
-      wire('oy',    'oyV',    'px', v => { layer.aoOffset[1] = v; });
-      wire('oz',    'ozV',    'px', v => { layer.aoOffset[2] = v; });
+      wireCheck('wsOn', 'wsOnV', v => { shade.enabled = v; });
+      wireCheck('wallOn', 'wallOnV', v => { shade.wallShade = v; syncOpacity(); });
+      wireCheck('gndOn', 'gndOnV', v => { shade.groundFx = v; });
+
+      wire('wsStr', 'wsStrV', v => v + '%', v => { shade.strength = v / 100; });
+      wire('wsFall', 'wsFallV', v => v + '%', v => { shade.band = v / 100; });
+
+      wire('sx', 'sxV', v => (v / 10).toFixed(1), v => { shade.shadowOffset[0] = v / 10; syncLight(); });
+      wire('sy', 'syV', v => (v / 10).toFixed(1), v => { shade.shadowOffset[1] = v / 10; syncLight(); });
+      wire('hscale', 'hscaleV', v => v + '%', v => { shade._heightScale = v / 100; });
+      wire('shInt', 'shIntV', v => v + '%', v => { shade.shadowAlpha = v / 100; });
+      wire('sBlur', 'sBlurV', v => v, v => { shade.shadowBlur = v / 10; });
+
+      wire('rMin', 'rMinV', v => v, v => { shade.aoRadiusMin = v; });
+      wire('rMax', 'rMaxV', v => v, v => { shade.aoRadiusMax = v; });
+      wire('aoInt', 'aoIntV', v => v, v => { shade.aoIntensity = v; });
+      wire('ox', 'oxV', v => v + 'px', v => { shade.aoOffset[0] = v; });
+      wire('oy', 'oyV', v => v + 'px', v => { shade.aoOffset[1] = v; });
+      wire('oz', 'ozV', v => v + 'px', v => { shade.aoOffset[2] = v; });
     });
   </script>
 </body>
